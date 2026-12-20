@@ -1,4 +1,5 @@
 import * as G from './game.js';
+import * as S from './sync.js';
 
 const KEY = 'goals_game_v1';
 const ICONS = ['💪', '📚', '🏃', '💧', '🧘', '😴', '💻', '🥗'];
@@ -25,7 +26,112 @@ const save = () => localStorage.setItem(KEY, JSON.stringify(game));
 function change(action) {
   action();
   save();
+  S.markChanged();
   render();
+  scheduleSync();
+}
+
+let syncStatus = '';
+let syncing = false;
+let syncAgain = false;
+let syncTimer;
+
+function scheduleSync() {
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(sync, 1500);
+}
+
+const isEmpty = (g) => !g.habits.length && !g.bosses.length && g.coins === 0 && g.xp === 0;
+
+/** Replaces this device's village with the cloud copy, keeping the old one aside. */
+function adopt(remote) {
+  const loaded = G.parseBackup(JSON.stringify(remote.data));
+  localStorage.setItem(`${KEY}_before_sync`, JSON.stringify(game));
+  G.settle(loaded, new Date());
+  game = loaded;
+  save();
+  S.setMeta({ version: remote.version, changes: 0 });
+}
+
+async function upload(version) {
+  const sent = S.meta().changes;
+  const next = await S.push(game, version);
+  // Another device saved first: look at its copy before trying again.
+  if (next === null) syncAgain = true;
+  else if (S.session()) S.setMeta({ version: next, changes: S.meta().changes - sent });
+}
+
+async function sync() {
+  if (!S.configured || !S.session()) return;
+  if (syncing) {
+    syncAgain = true;
+    return;
+  }
+  syncing = true;
+  try {
+    const remote = await S.pull();
+    // Never swap the village underneath an open form.
+    if ($('dialog').open) return;
+    const { version, changes } = S.meta();
+    if (!remote) await upload(null);
+    else if (remote.version === version) {
+      if (changes) await upload(version);
+    } else if (isEmpty(game) || (version !== null && !changes)) adopt(remote);
+    else {
+      const choice = el('select', {},
+        el('option', { value: 'cloud', textContent: 'Use the cloud village' }),
+        el('option', { value: 'device', textContent: "Keep this device's village" }));
+      const result = await ask('The two villages differ', [['The other one is replaced', choice]]);
+      if (!result) {
+        syncStatus = 'Sync paused until you choose a village.';
+        return;
+      }
+      if (result[0] === 'cloud') adopt(remote);
+      else await upload(remote.version);
+    }
+    syncStatus = 'Synced';
+  } catch (error) {
+    syncStatus = `Not synced: ${error.message}`;
+  } finally {
+    syncing = false;
+    if (!$('dialog').open) render();
+    if (syncAgain) {
+      syncAgain = false;
+      scheduleSync();
+    }
+  }
+}
+
+async function signIn() {
+  const email = el('input', { type: 'email', required: true, autocomplete: 'username' });
+  const password = el('input', { type: 'password', required: true, autocomplete: 'current-password' });
+  const result = await ask('Sign in to sync', [['Email', email], ['Password', password]]);
+  if (!result) return;
+  try {
+    await S.signIn(result[0], password.value);
+    render();
+    await sync();
+  } catch (error) {
+    alert(`Could not sign in: ${error.message}`);
+  }
+}
+
+function signOut() {
+  S.signOut();
+  syncStatus = '';
+  render();
+}
+
+function syncCard() {
+  if (!S.configured) return [];
+  const user = S.session();
+  const buttons = user
+    ? [button('Sync now', sync, { className: 'plain' }), button('Sign out', signOut, { className: 'plain' })]
+    : [button('Sign in', signIn)];
+  return [el('div', { className: 'card' },
+    el('strong', { textContent: 'Sync' }),
+    el('small', { textContent: user ? `${user.email}. ${syncStatus}` : 'Sign in to share one village across devices.' }),
+    el('nav', {}, ...buttons))];
 }
 
 /** Shows a small form and resolves to its values, or null if cancelled. */
@@ -113,9 +219,9 @@ function importBackup() {
 function toggle(habit) {
   const now = new Date();
   if (!G.isDone(habit, now)) return change(() => G.check(game, habit, now));
-  if (!G.uncheck(game, habit, now)) alert('Too late to undo: those coins are spent.');
-  save();
-  render();
+  let undone = false;
+  change(() => (undone = G.uncheck(game, habit, now)));
+  if (!undone) alert('Too late to undo: those coins are spent.');
 }
 
 function removeHabit(habit) {
@@ -229,7 +335,7 @@ function shopView() {
       button('Export', exportBackup, { className: 'plain' }),
       button('Import', importBackup, { className: 'plain' })));
   const locked = game.penaltyDue ? [el('p', { textContent: '🔒 Locked until your penalty task is done.' })] : [];
-  return [...locked, ...rewards, penalty, backup];
+  return [...locked, ...rewards, penalty, ...syncCard(), backup];
 }
 
 function render() {
@@ -257,11 +363,16 @@ function refresh() {
 $('add').onclick = () => ({ village: addHabit, bosses: addBoss, shop: addReward })[tab]();
 for (const b of $('tabs').children) b.onclick = () => show(b.dataset.tab);
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && !$('dialog').open) refresh();
+  if (!document.hidden && !$('dialog').open) {
+    refresh();
+    sync();
+  }
 });
+window.addEventListener('online', sync);
 
 try {
   refresh();
+  sync();
 } catch (error) {
   // Leave the saved data untouched so it can be recovered.
   $('view').textContent = `Could not read your saved village. ${error}`;
