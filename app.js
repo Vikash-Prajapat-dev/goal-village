@@ -3,10 +3,11 @@ import * as G from './game.js';
 const KEY = 'goals_game_v1';
 const ICONS = ['💪', '📚', '🏃', '💧', '🧘', '😴', '💻', '🥗'];
 const BUILDINGS = { Tent: '⛺', Hut: '🛖', House: '🏠', Landmark: '🏰' };
+const TITLES = { village: 'Add habit', bosses: 'New boss', shop: 'Add reward' };
 
 const $ = (id) => document.getElementById(id);
 let game;
-let inShop = false;
+let tab = 'village';
 
 /** Builds an element. Text is never parsed as HTML. */
 function el(tag, props = {}, ...children) {
@@ -41,11 +42,38 @@ function ask(title, fields) {
 }
 
 const textField = (value = '') => el('input', { value, required: true, maxLength: 40 });
+const dateField = () => {
+  const today = G.dayOf(new Date());
+  return el('input', { type: 'date', min: today, value: G.addDays(today, 7), required: true });
+};
 
 async function addHabit() {
   const icon = el('select', {}, ...ICONS.map((i) => el('option', { textContent: i })));
   const result = await ask('New daily habit', [['Name', textField()], ['Icon', icon]]);
   if (result && result[0]) change(() => G.addHabit(game, result[0], result[1], new Date()));
+}
+
+async function addBoss() {
+  const tasks = el('textarea', { rows: 4, required: true, placeholder: 'One task on each line' });
+  const habit = el('select', {}, el('option', { value: '', textContent: 'None' }),
+    ...game.habits.map((h) => el('option', { value: h.id, textContent: `${h.icon} ${h.name}` })));
+  const result = await ask('New boss', [
+    ['Big goal', textField()],
+    ['Deadline', dateField()],
+    ['Tasks', tasks],
+    ['Habit that also attacks it', habit],
+  ]);
+  if (!result) return;
+  const [name, deadline, lines, habitId] = result;
+  const titles = lines.split('\n').map((l) => l.trim()).filter(Boolean);
+  if (name && deadline && titles.length) {
+    change(() => G.addBoss(game, name, deadline, titles, habitId, new Date()));
+  }
+}
+
+async function rematch(boss) {
+  const result = await ask(`Rematch: ${boss.name}`, [['New deadline', dateField()]]);
+  if (result && result[0]) change(() => G.rematch(game, boss, result[0]));
 }
 
 async function addReward() {
@@ -61,6 +89,27 @@ async function editPenalty() {
   if (result && result[0]) change(() => (game.penaltyTask = result[0]));
 }
 
+function exportBackup() {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(game, null, 2)], { type: 'application/json' }));
+  el('a', { href: url, download: `goal-village-${G.dayOf(new Date())}.json` }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function importBackup() {
+  const input = el('input', { type: 'file', accept: '.json,application/json' });
+  input.onchange = async () => {
+    try {
+      const loaded = G.parseBackup(await input.files[0].text());
+      if (!confirm('Replace the village on this device with the backup?')) return;
+      G.settle(loaded, new Date());
+      change(() => (game = loaded));
+    } catch (error) {
+      alert(`Could not import: ${error.message}`);
+    }
+  };
+  input.click();
+}
+
 function toggle(habit) {
   const now = new Date();
   if (!G.isDone(habit, now)) return change(() => G.check(game, habit, now));
@@ -74,6 +123,13 @@ function removeHabit(habit) {
   change(() => game.habits.splice(game.habits.indexOf(habit), 1));
 }
 
+function removeBoss(boss) {
+  if (!confirm(`Remove ${boss.name}? It is deleted for good.`)) return;
+  change(() => game.bosses.splice(game.bosses.indexOf(boss), 1));
+}
+
+const removeButton = (name, onclick) => button('✕', onclick, { className: 'plain', ariaLabel: `Remove ${name}` });
+
 function building(habit) {
   const state = G.condition(habit);
   const tier = G.tier(habit);
@@ -81,6 +137,10 @@ function building(habit) {
   return el('div', { className: 'building' },
     el('span', { textContent: state === 'ruined' ? '🏚️' : BUILDINGS[tier] }),
     `${habit.icon} ${label}`);
+}
+
+function trophy(boss) {
+  return el('div', { className: 'building' }, el('span', { textContent: '🏆' }), boss.name);
 }
 
 function habitRow(habit) {
@@ -94,21 +154,63 @@ function habitRow(habit) {
     el('span', { className: 'icon', textContent: habit.icon }),
     el('div', { className: 'grow' }, habit.name,
       el('small', { textContent: `🔥 ${habit.streak}  •  best ${habit.best}` })),
-    button('✕', () => removeHabit(habit), { className: 'plain', ariaLabel: `Remove ${habit.name}` }),
+    removeButton(habit.name, () => removeHabit(habit)),
     box);
 }
 
+function bossCard(boss) {
+  const status = boss.won
+    ? '🏆 Defeated'
+    : boss.escaped
+      ? '💥 Deadline passed. It damaged your village.'
+      : `❤️ ${G.hp(boss)} / ${G.maxHp(boss)}  •  due ${boss.deadline}`;
+  const tasks = boss.tasks.map((task) =>
+    el('label', { className: 'task' },
+      el('input', {
+        type: 'checkbox',
+        checked: task.done,
+        disabled: !G.isActive(boss),
+        onchange: () => change(() => G.toggleTask(game, boss, task, new Date())),
+      }),
+      task.title));
+  return el('div', { className: 'card' },
+    el('div', { className: 'head' },
+      el('span', { className: 'icon', textContent: boss.won ? '💀' : '🐉' }),
+      el('div', { className: 'grow' }, boss.name, el('small', { textContent: status })),
+      removeButton(boss.name, () => removeBoss(boss))),
+    el('progress', { max: G.maxHp(boss), value: G.hp(boss) }),
+    ...tasks,
+    ...(boss.escaped ? [button('Rematch', () => rematch(boss))] : []));
+}
+
+function penaltyRow() {
+  if (!game.penaltyDue) return [];
+  return [el('div', { className: 'row penalty' },
+    el('div', { className: 'grow' }, `Penalty: ${game.penaltyTask}`,
+      el('small', { textContent: 'The shop stays locked until you do it.' })),
+    button('Done', () => change(() => G.completePenalty(game))))];
+}
+
 function villageView() {
-  const village = game.habits.length
-    ? el('div', { className: 'village' }, ...game.habits.map(building))
+  const items = [...game.habits.map(building), ...game.bosses.filter((b) => b.won).map(trophy)];
+  const village = items.length
+    ? el('div', { className: 'village' }, ...items)
     : el('div', { className: 'village', textContent: 'Your village is empty. Add a habit to pitch the first tent.' });
-  const penalty = game.penaltyDue
-    ? [el('div', { className: 'row penalty' },
-        el('div', { className: 'grow' }, `Penalty: ${game.penaltyTask}`,
-          el('small', { textContent: 'The shop stays locked until you do it.' })),
-        button('Done', () => change(() => G.completePenalty(game))))]
-    : [];
-  return [...penalty, village, ...game.habits.map(habitRow)];
+  const attacking = game.bosses.filter(G.isActive).map((b) =>
+    el('button', {
+      type: 'button',
+      className: 'alert',
+      textContent: `🐉 ${b.name}  ❤️ ${G.hp(b)}  •  due ${b.deadline}`,
+      onclick: () => show('bosses'),
+    }));
+  return [village, ...attacking, ...game.habits.map(habitRow)];
+}
+
+function bossView() {
+  if (!game.bosses.length) {
+    return [el('p', { className: 'empty', textContent: 'No bosses yet. Turn a big goal with a deadline into one.' })];
+  }
+  return [...game.bosses].sort((a, b) => a.won - b.won || a.deadline.localeCompare(b.deadline)).map(bossCard);
 }
 
 function shopView() {
@@ -120,31 +222,40 @@ function shopView() {
   const penalty = el('div', { className: 'row' },
     el('div', { className: 'grow' }, 'Penalty task', el('small', { textContent: game.penaltyTask })),
     button('Edit', editPenalty, { className: 'plain', disabled: game.penaltyDue }));
+  const backup = el('div', { className: 'card' },
+    el('strong', { textContent: 'Backup' }),
+    el('small', { textContent: 'Save your village to a file, or load it on another device.' }),
+    el('nav', {},
+      button('Export', exportBackup, { className: 'plain' }),
+      button('Import', importBackup, { className: 'plain' })));
   const locked = game.penaltyDue ? [el('p', { textContent: '🔒 Locked until your penalty task is done.' })] : [];
-  return [...locked, ...rewards, penalty, el('nav', {}, button('Add reward', addReward))];
+  return [...locked, ...rewards, penalty, backup];
 }
 
 function render() {
   $('stats').textContent = `Level ${G.level(game)}  •  🪙 ${game.coins}  •  ❄️ ${game.freezes}`;
-  $('view').replaceChildren(...(inShop ? shopView() : villageView()));
-  $('toggle-shop').textContent = inShop ? 'Village' : 'Shop';
-  $('add').hidden = inShop;
+  const view = tab === 'shop' ? shopView() : tab === 'bosses' ? bossView() : villageView();
+  $('view').replaceChildren(...penaltyRow(), ...view);
+  $('add').textContent = TITLES[tab];
+  for (const b of $('tabs').children) b.ariaPressed = String(b.dataset.tab === tab);
+}
+
+function show(next) {
+  tab = next;
+  render();
 }
 
 /** Re-reads storage and counts missed days, since a new day may have started. */
 function refresh() {
   const saved = localStorage.getItem(KEY);
-  game = saved ? JSON.parse(saved) : G.freshGame(new Date());
+  game = saved ? G.upgrade(JSON.parse(saved)) : G.freshGame(new Date());
   G.settle(game, new Date());
   save();
   render();
 }
 
-$('add').onclick = addHabit;
-$('toggle-shop').onclick = () => {
-  inShop = !inShop;
-  render();
-};
+$('add').onclick = () => ({ village: addHabit, bosses: addBoss, shop: addReward })[tab]();
+for (const b of $('tabs').children) b.onclick = () => show(b.dataset.tab);
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && !$('dialog').open) refresh();
 });
@@ -155,7 +266,7 @@ try {
   // Leave the saved data untouched so it can be recovered.
   $('view').textContent = `Could not read your saved village. ${error}`;
   $('add').hidden = true;
-  $('toggle-shop').hidden = true;
+  $('tabs').hidden = true;
 }
 
 // Ask the browser not to clear the village when space runs low.
