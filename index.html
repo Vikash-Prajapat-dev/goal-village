@@ -29,9 +29,16 @@
     button { font: inherit; padding: 8px 14px; border: 0; border-radius: 999px; background: var(--accent); color: #fff; cursor: pointer; }
     button:disabled { opacity: .4; cursor: default; }
     button.plain { background: var(--card); color: inherit; }
-    .village { display: flex; flex-wrap: wrap; gap: 16px; justify-content: center; align-content: center; min-height: 140px; padding: 12px; border-radius: 16px; background: #cde8b5; color: #1b1b1b; text-align: center; }
+    .village { display: flex; flex-wrap: wrap; gap: 16px; justify-content: center; align-content: center; min-height: 140px; padding: 12px; border-radius: 16px; background: linear-gradient(#bfe3f5, #cde8b5 60%); color: #1b1b1b; text-align: center; }
     .building { width: 90px; }
-    .building span { display: block; font-size: 48px; }
+    .building svg { display: block; width: 90px; height: 72px; }
+    .building { overflow-wrap: anywhere; }
+    .calendar { display: grid; grid-auto-flow: column; grid-template-rows: repeat(7, 14px); grid-auto-columns: 14px; gap: 3px; }
+    .calendar i { border-radius: 3px; background: color-mix(in srgb, currentColor 16%, transparent); }
+    .calendar i.full { background: #4f9e46; }
+    .calendar i.part { background: #a9cf8f; }
+    .calendar i.before { opacity: .35; }
+    .head button { padding: 6px 10px; }
     .row { display: flex; align-items: center; gap: 12px; margin: 8px 0; padding: 12px; border-radius: 12px; background: var(--card); }
     .row .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
     .row small { display: block; opacity: .7; }
@@ -52,6 +59,7 @@
     <nav id="tabs">
       <button type="button" class="plain" data-tab="village">Village</button>
       <button type="button" class="plain" data-tab="bosses">Bosses</button>
+      <button type="button" class="plain" data-tab="stats">Stats</button>
       <button type="button" class="plain" data-tab="shop">Shop</button>
     </nav>
     <p id="stats"></p>
