@@ -12,7 +12,7 @@ const newId = () => `${Date.now().toString(36)}-${Math.random().toString(36).sli
 
 export function addGoal(game, name, main, now) {
   if (game.goals.length >= MAX_GOALS) return null;
-  const goal = { id: newId(), name, main, created: G.dayOf(now) };
+  const goal = { id: newId(), name, main, area: 'career', created: G.dayOf(now) };
   game.goals.push(goal);
   return goal;
 }
@@ -146,8 +146,9 @@ export function toggleItem(game, item, now) {
     item.done = true;
     item.doneOn = today;
     item.paid = G.COINS_PER_CHECK + (isTop(game, item, now) ? TOP_BONUS : 0);
+    item.area = game.goals.find((g) => g.id === item.goalId)?.area;
     game.coins += item.paid;
-    game.xp += item.paid;
+    G.gainXp(game, item.area, item.paid);
     return true;
   }
   // A defeated milestone and yesterday's work stay as they are.
@@ -157,6 +158,6 @@ export function toggleItem(game, item, now) {
   item.done = false;
   item.doneOn = null;
   game.coins -= paid;
-  game.xp -= paid;
+  G.gainXp(game, item.area, -paid);
   return true;
 }

@@ -11,8 +11,21 @@ export const PAY = { normal: COINS_PER_CHECK, hard: 15, max: 20 };
 export const BADGES = [3, 7, 30, 100];
 export const BONUS = 10;
 export const LOOT_COINS = 20;
+export const REPAIR_COST = 30;
+export const QUEST_LENGTH = 3;
+const QUEST_DAYS = 14;
 const LOG_DAYS = 400;
 const MISS_DAYS = 21;
+
+export const AREAS = { health: 'Health', mind: 'Mind', career: 'Career', social: 'Social' };
+const ICON_AREA = { '📚': 'mind', '🧘': 'mind', '📵': 'mind', '💻': 'career' };
+export const areaFor = (icon) => ICON_AREA[icon] ?? 'health';
+
+/** Adds XP, or takes it back with a negative amount, overall and in one area. */
+export function gainXp(game, area, amount) {
+  game.xp += amount;
+  if (Object.hasOwn(AREAS, area)) game.areaXp[area] = Math.max(0, (game.areaXp[area] ?? 0) + amount);
+}
 
 const pad = (n) => String(n).padStart(2, '0');
 
@@ -39,6 +52,7 @@ export const freshGame = (now) => ({
   plans: {},
   reviews: {},
   holidays: [],
+  areaXp: {},
   rewards:[{ name: 'Movie night', cost: 100 }],
   coins: 0,
   xp: 0,
@@ -62,6 +76,9 @@ function normalise(h) {
   h.minimum = h.kind === 'build' && typeof h.minimum === 'string' ? h.minimum : '';
   h.cue = typeof h.cue === 'string' ? h.cue : '';
   h.missed = Array.isArray(h.missed) ? h.missed : [];
+  h.area = Object.hasOwn(AREAS, h.area) ? h.area : areaFor(h.icon);
+  h.quest = Number.isFinite(h.quest?.lost) && Number.isFinite(h.quest.done) && typeof h.quest.until === 'string' ? h.quest : null;
+  h.recovered = h.recovered ?? null;
 }
 
 /** Fills in what older saves and backups do not have yet. */
@@ -71,6 +88,8 @@ export function upgrade(game) {
   game.plans ??= {};
   game.reviews ??= {};
   game.holidays ??= [];
+  game.areaXp ??= {};
+  for (const g of game.goals) g.area = Object.hasOwn(AREAS, g.area) ? g.area : 'career';
   for (const h of game.habits) {
     h.id ??= newId();
     normalise(h);
@@ -101,6 +120,7 @@ export function parseBackup(text) {
     all(data.goals ?? [], (g) => isText(g.id) && isText(g.name) && isDate(g.created)) &&
     typeof (data.plans ?? {}) === 'object' &&
     typeof (data.reviews ?? {}) === 'object' &&
+    Object.values(data.areaXp ?? {}).every(isCount) &&
     all(data.holidays ?? [], (h) => isText(h.name) && isDate(h.from) && isDate(h.to)) &&
     Object.values(data.plans ?? {}).every((week) => all(week, (i) => isText(i.title) && isText(i.goalId))) &&
     all(data.bosses ?? [], (b) => isText(b.name) && isDate(b.deadline) && isCount(b.damage) && all(b.tasks, (t) => isText(t.title)));
@@ -194,7 +214,9 @@ function claimVictory(game, boss) {
   if (!isActive(boss) || hp(boss) > 0) return;
   boss.won = true;
   game.coins += maxHp(boss);
-  game.xp += maxHp(boss);
+  const goal = game.goals.find((g) => g.id === boss.goalId);
+  const habit = game.habits.find((h) => h.id === boss.habitId);
+  gainXp(game, goal?.area ?? habit?.area, maxHp(boss));
 }
 
 /** Tasks that keep their title stay ticked. A defeated boss only changes name. */
@@ -251,11 +273,22 @@ function excused(game, h, day) {
   return kept >= Math.min(h.perWeek, possible);
 }
 
+/** Ends a streak, and offers a quest to win half of it back. */
+function breakStreak(h, day) {
+  const open = h.quest && h.quest.until >= day;
+  if (h.streak > 1 && (!open || h.streak > h.quest.lost)) {
+    h.quest = { lost: h.streak, done: 0, from: day, until: addDays(day, QUEST_DAYS) };
+  }
+  h.streak = 0;
+}
+
 /**
  * One miss only warns. A second in a row costs a freeze if there is a streak
  * to protect, and otherwise ends it.
  */
 function miss(game, habit, day) {
+  // The quest asks for days in a row.
+  if (habit.quest) habit.quest.done = 0;
   const entry = { day, streak: habit.streak, misses: habit.misses, froze: false };
   habit.missed = [...habit.missed.filter((m) => m.day > addDays(day, -MISS_DAYS)), entry];
   if (habit.misses === 0) {
@@ -267,7 +300,7 @@ function miss(game, habit, day) {
     entry.froze = true;
     return;
   }
-  habit.streak = 0;
+  breakStreak(habit, day);
   damage(game, habit);
 }
 
@@ -298,6 +331,13 @@ function forgive(game, h) {
   game.freezes = Math.min(MAX_FREEZES, game.freezes + wrong.filter((m) => m.froze).length);
   h.missed = h.missed.filter((m) => !wrong.includes(m));
   if (stillMissed) return true;
+  // A break that never happened needs no quest, and nothing a quest paid back.
+  const undone = (break_) => break_ && wrong.some((m) => m.day === break_.from);
+  if (undone(h.quest)) h.quest = null;
+  if (undone(h.recovered)) {
+    h.streak = Math.max(0, h.streak - h.recovered.days);
+    h.recovered = null;
+  }
   if (h.doneOn && h.doneOn > first.day) {
     // Checked in since: give the old streak back only if it had been reset.
     if (wrong.some((m) => m.misses > 0 && !m.froze)) h.streak += first.streak;
@@ -341,7 +381,9 @@ export const loot = {
 
 /** Restarting pays extra, and double on a Monday or the 1st. */
 export function comebackBonus(habit, day) {
-  if (habit.streak > 0 || habit.misses === 0) return 0;
+  // A repair clears the cracks, so a day missed since the last check-in counts too.
+  const broke = habit.misses > 0 || habit.quest?.until >= day || habit.missed?.some((m) => m.day > (habit.doneOn ?? ''));
+  if (habit.streak > 0 || !broke) return 0;
   return weekday(day) === 1 || day.endsWith('-01') ? BONUS * 2 : BONUS;
 }
 
@@ -364,19 +406,28 @@ export function check(game, habit, now) {
   const comeback = comebackBonus(habit, today);
   const lucky = loot.roll(habit, today) ? LOOT_COINS : 0;
   const pay = PAY[habit.difficulty] + comeback + lucky;
-  const before = { streak, best, misses, doneOn, pay, freeze: false, hits: [] };
+  if (habit.quest && habit.quest.until < today) habit.quest = null;
+  const quest = habit.quest && { ...habit.quest };
+  const before = { streak, best, misses, doneOn, quest, recovered: habit.recovered, area: habit.area, pay, freeze: false, hits: [] };
   habit.doneOn = today;
   habit.log[today] = 1;
   for (const d of Object.keys(habit.log)) if (d < addDays(today, -LOG_DAYS)) delete habit.log[d];
   habit.streak++;
   habit.misses = 0;
-  habit.best = Math.max(habit.best, habit.streak);
   if (habit.streak % 7 === 0 && game.freezes < MAX_FREEZES) {
     game.freezes++;
     before.freeze = true;
   }
+  let recovered = 0;
+  if (habit.quest && ++habit.quest.done >= QUEST_LENGTH) {
+    recovered = Math.floor(habit.quest.lost / 2);
+    habit.streak += recovered;
+    habit.recovered = { from: habit.quest.from, days: recovered };
+    habit.quest = null;
+  }
+  habit.best = Math.max(habit.best, habit.streak);
   game.coins += pay;
-  game.xp += pay;
+  gainXp(game, habit.area, pay);
   for (const boss of game.bosses) {
     if (!isActive(boss) || boss.habitId !== habit.id) continue;
     // Habits can take at most half of a boss, so its tasks still matter.
@@ -387,8 +438,9 @@ export function check(game, habit, now) {
     claimVictory(game, boss);
   }
   habit.undo = before;
-  const badge = habit.streak > best && BADGES.includes(habit.streak) ? habit.streak : 0;
-  return { pay, comeback, loot: lucky, badge };
+  // A quest can jump past a badge, so look for any newly passed.
+  const badge = BADGES.filter((n) => n > best && n <= habit.streak).pop() ?? 0;
+  return { pay, comeback, loot: lucky, badge, recovered };
 }
 
 /** Reverts today's check-in. Refused once its coins have been spent. */
@@ -396,12 +448,12 @@ export function uncheck(game, habit, now) {
   const before = habit.undo;
   const paid = before?.pay ?? COINS_PER_CHECK;
   if (!isDone(habit, now) || !before || game.coins < paid) return false;
-  const { freeze, hits = [], pay, ...previous } = before;
+  const { freeze, hits = [], pay, area, ...previous } = before;
   Object.assign(habit, previous, { undo: null });
   delete habit.log[dayOf(now)];
   if (freeze && game.freezes > 0) game.freezes--;
   game.coins -= paid;
-  game.xp -= paid;
+  gainXp(game, area, -paid);
   for (const { boss: id, hit } of hits) {
     const boss = game.bosses.find((b) => b.id === id);
     if (boss && !boss.won) boss.damage = Math.max(0, boss.damage - hit);
@@ -417,10 +469,11 @@ export function addCount(game, habit, delta, now) {
   if (next < habit.target && isDone(habit, now) && !uncheck(game, habit, now)) return false;
   habit.count = next;
   habit.countOn = today;
-  if (next >= habit.target) check(game, habit, now);
+  let result;
+  if (next >= habit.target) result = check(game, habit, now);
   else if (next > 0) habit.log[today] = next / habit.target;
   else delete habit.log[today];
-  return true;
+  return result ?? true;
 }
 
 /** A slip on a habit being quit ends the streak at once. Freezes do not cover it. */
@@ -428,9 +481,22 @@ export function slip(game, habit, now) {
   settle(game, now);
   if (isDone(habit, now) || slipped(habit, now)) return;
   habit.slipOn = dayOf(now);
-  habit.streak = 0;
+  if (habit.quest) habit.quest.done = 0;
+  breakStreak(habit, habit.slipOn);
   habit.undo = null;
   damage(game, habit);
+}
+
+/** Coins mend a cracked building. Ruins and a due penalty cannot be bought off. */
+export const canRepair = (game, habit) =>
+  condition(habit) === 'cracked' && !game.penaltyDue && game.coins >= REPAIR_COST;
+
+export function repair(game, habit, now) {
+  settle(game, now);
+  if (!canRepair(game, habit)) return false;
+  game.coins -= REPAIR_COST;
+  habit.misses = 0;
+  return true;
 }
 
 /** Unlocks the shop and turns ruins back into cracked buildings. */

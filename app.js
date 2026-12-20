@@ -33,12 +33,27 @@ const iconButton = (label, name, onclick, props = {}) =>
 
 const save = () => localStorage.setItem(KEY, JSON.stringify(game));
 
+const wonIds = () => new Set(game.bosses.filter((b) => b.won).map((b) => b.id));
+
 function change(action) {
+  const current = game;
+  const won = wonIds();
   action();
   save();
   S.markChanged();
   render();
   scheduleSync();
+  // An imported village brings old wins with it, so only wins in this one count.
+  const fresh = game === current && game.bosses.find((b) => b.won && !won.has(b.id));
+  if (fresh) setTimeout(() => !$('dialog').open && keepUp(fresh.id), 400);
+}
+
+/** After a win, offers a habit so the progress is not lost again. */
+function keepUp(bossId) {
+  const boss = game.bosses.find((b) => b.id === bossId);
+  if (!boss) return;
+  const area = game.goals.find((g) => g.id === boss.goalId)?.area;
+  habitForm(undefined, { bossId, area, name: boss.name, title: `🏆 ${boss.name} won! Keep it up with a habit?` });
 }
 
 let syncStatus = '';
@@ -161,11 +176,18 @@ const dateField = (value) => {
 };
 
 /** The form for a new habit, or for editing one. */
-async function habitForm(habit) {
+async function habitForm(habit, suggestion) {
   const kind = select(Object.entries(KINDS), habit?.kind ?? 'build');
-  const name = textField(habit?.name);
+  const name = textField(habit?.name ?? suggestion?.name);
   const icons = habit && !ICONS.includes(habit.icon) ? [habit.icon, ...ICONS] : ICONS;
-  const icon = select(icons.map((i) => [i, i]), habit?.icon);
+  const icon = select(icons.map((i) => [i, `${i} ${art.buildingName(i)}`]), habit?.icon);
+  const area = select(Object.entries(G.AREAS), habit?.area ?? suggestion?.area ?? G.areaFor(icon.value));
+  // The area follows the icon unless it is already set, or chosen by hand.
+  let areaChosen = Boolean(habit || suggestion?.area);
+  area.onchange = () => (areaChosen = true);
+  icon.onchange = () => {
+    if (!areaChosen) area.value = G.areaFor(icon.value);
+  };
   const perWeek = select([7, 6, 5, 4, 3, 2, 1].map((n) => [String(n), n === 7 ? 'Every day' : `${n} days a week`]), String(habit?.perWeek ?? 7));
   const target = numberField(habit?.target ?? 8);
   const unit = el('input', { value: habit?.unit ?? '', maxLength: 16, placeholder: 'glasses, pages, minutes' });
@@ -176,9 +198,9 @@ async function habitForm(habit) {
   const offBoxes = [1, 2, 3, 4, 5, 6, 0].map((day) =>
     [day, el('input', { type: 'checkbox', checked: habit?.offDays.includes(day) ?? false })]);
   const offDays = el('div', {}, ...offBoxes.map(([day, box]) => el('label', { className: 'day' }, box, DAY_NAMES[day].slice(0, 3))));
-  const result = ask(habit ? 'Edit habit' : 'New habit', [
-    ['Type', kind], ['Name', name], ['Icon', icon], ['How often', perWeek], ['Daily target', target], ['Unit', unit],
-    ['Weekly days off (no penalty)', offDays], ['Minimum version for a bad day', minimum], ['Difficulty', difficulty],
+  const result = ask(suggestion?.title ?? (habit ? 'Edit habit' : 'New habit'), [
+    ['Type', kind], ['Name', name], ['Icon and building', icon], ['How often', perWeek], ['Daily target', target], ['Unit', unit],
+    ['Area', area], ['Weekly days off (no penalty)', offDays], ['Minimum version for a bad day', minimum], ['Difficulty', difficulty],
     ['Time (optional)', time], ['When or where (optional)', cue],
   ]);
   const showRelevant = () => {
@@ -201,10 +223,15 @@ async function habitForm(habit) {
     difficulty: difficulty.value,
     remindAt: time.value || undefined,
     cue: cue.value.trim(),
+    area: area.value,
   };
   change(() => {
     if (habit) G.editHabit(game, habit, { ...options, name: title, icon: picture }, new Date());
-    else G.addHabit(game, title, picture, new Date(), options);
+    else {
+      G.addHabit(game, title, picture, new Date(), options);
+      const boss = game.bosses.find((b) => b.id === suggestion?.bossId);
+      if (boss) boss.kept = true;
+    }
   });
 }
 
@@ -217,13 +244,14 @@ async function goalForm(goal) {
   const main = el('input', { type: 'checkbox', checked: goal?.main ?? false });
   const why = el('input', { value: goal?.why ?? '', maxLength: 120, placeholder: 'So that I can…' });
   const target = el('input', { value: goal?.quarter?.target ?? '', maxLength: 80, placeholder: 'Finish 3 modules' });
-  const fields = [['Goal for the year', name], ['Why it matters to you', why], ['Target for the next 12 weeks', target], ['Main focus (pick 1 or 2)', main]];
+  const area = select(Object.entries(G.AREAS), goal?.area ?? 'career');
+  const fields = [['Goal for the year', name], ['Area', area], ['Why it matters to you', why], ['Target for the next 12 weeks', target], ['Main focus (pick 1 or 2)', main]];
   if (!(await ask(goal ? 'Edit goal' : 'New year goal', fields))) return;
   const title = name.value.trim();
   if (!title) return;
   change(() => {
     const saved = goal ?? P.addGoal(game, title, main.checked, new Date());
-    Object.assign(saved, { name: title, main: main.checked, why: why.value.trim() });
+    Object.assign(saved, { name: title, main: main.checked, why: why.value.trim(), area: area.value });
     P.setTarget(saved, target.value.trim(), new Date());
   });
 }
@@ -357,6 +385,7 @@ function holidayCard() {
 function celebrate(result) {
   if (!result) return;
   const parts = [
+    result.recovered ? `⚔️ Comeback quest complete: streak +${result.recovered}` : '',
     result.badge ? `🏅 ${result.badge}-day streak badge!` : '',
     result.comeback ? `💫 Comeback bonus +${result.comeback}` : '',
     result.loot ? `🎁 Surprise loot +${result.loot}` : '',
@@ -489,21 +518,15 @@ function toggle(habit) {
 }
 
 function count(habit, delta) {
-  const now = new Date();
-  const was = G.isDone(habit, now);
-  const coins = game.coins;
-  const { best, streak, misses } = habit;
-  let allowed = true;
-  change(() => (allowed = G.addCount(game, habit, delta, now)));
-  if (!allowed) return spent();
-  if (was || !G.isDone(habit, now)) return;
-  // addCount does not report what the check-in paid, so it is worked out here.
-  const comeback = G.comebackBonus({ streak, misses }, G.dayOf(now));
-  celebrate({
-    comeback,
-    loot: game.coins - coins - G.PAY[habit.difficulty] - comeback,
-    badge: habit.streak > best && G.BADGES.includes(habit.streak) ? habit.streak : 0,
-  });
+  let result;
+  change(() => (result = G.addCount(game, habit, delta, new Date())));
+  if (!result) return spent();
+  celebrate(result);
+}
+
+function repair(habit) {
+  if (!confirm(`Repair ${habit.name} for ${G.REPAIR_COST} coins?`)) return;
+  change(() => G.repair(game, habit, new Date()));
 }
 
 function slip(habit) {
@@ -526,8 +549,8 @@ function drawing(svg, label) {
 function building(habit) {
   const state = G.condition(habit);
   const tier = G.tier(habit);
-  const label = state === 'sound' ? tier : state === 'cracked' ? 'Cracked' : 'Ruins';
-  return drawing(art.building(tier, state), `${habit.icon} ${label}`);
+  const label = state === 'sound' ? art.buildingLabel(habit.icon, tier) : state === 'cracked' ? 'Cracked' : 'Ruins';
+  return drawing(art.building(tier, state, habit.icon), `${habit.icon} ${label}`);
 }
 
 function habitRow(habit) {
@@ -543,6 +566,9 @@ function habitRow(habit) {
   else if (habit.misses === 1 && !G.isDone(habit, now)) notes.push('⚠️ missed once, do not miss twice');
   const comeback = G.comebackBonus(habit, today);
   if (comeback && !G.isDone(habit, now)) notes.push(`💫 comeback +${comeback}`);
+  if (habit.quest && habit.quest.until >= today) {
+    notes.push(`⚔️ quest ${habit.quest.done}/${G.QUEST_LENGTH} days to win back ${Math.floor(habit.quest.lost / 2)}`);
+  }
   if (habit.minimum) notes.push(atMinimum ? `minimum done: ${habit.minimum}` : `minimum: ${habit.minimum}`);
 
   const controls = habit.kind === 'count'
@@ -567,6 +593,13 @@ function habitRow(habit) {
   return el('div', { className: 'row' },
     el('span', { className: 'icon', textContent: habit.icon }),
     el('div', { className: 'grow' }, habit.name, el('small', { textContent: notes.join('  •  ') })),
+    ...(G.condition(habit) === 'cracked'
+      ? [button(`🔧 ${G.REPAIR_COST}`, () => repair(habit), {
+          className: 'plain',
+          disabled: !G.canRepair(game, habit),
+          ariaLabel: `Repair ${habit.name} for ${G.REPAIR_COST} coins`,
+        })]
+      : []),
     ...controls);
 }
 
@@ -582,9 +615,21 @@ function calendar(habit) {
   return grid;
 }
 
+/** XP and level of each part of life. */
+function areaCard() {
+  return el('div', { className: 'card' },
+    el('strong', { textContent: 'Areas' }),
+    ...Object.entries(G.AREAS).map(([key, name]) => {
+      const xp = game.areaXp[key] ?? 0;
+      return el('div', {}, `${name}  •  level ${G.level({ xp })}`,
+        el('small', { textContent: `${xp % G.XP_PER_LEVEL} of ${G.XP_PER_LEVEL} XP to the next level` }),
+        el('progress', { className: 'area', max: G.XP_PER_LEVEL, value: xp % G.XP_PER_LEVEL }));
+    }));
+}
+
 function statsView() {
   if (!game.habits.length) {
-    return [el('p', { className: 'empty', textContent: 'Add a habit to start your history.' })];
+    return [areaCard(), el('p', { className: 'empty', textContent: 'Add a habit to start your history.' })];
   }
   const now = new Date();
   const reviews = Object.entries(game.reviews).sort(([a], [b]) => b.localeCompare(a)).slice(0, 4);
@@ -594,7 +639,7 @@ function statsView() {
       ...[['Worked', r.worked], ['In the way', r.blocked], ['Change', r.change]]
         .filter(([, text]) => text)
         .map(([label, text]) => el('small', { textContent: `${label}: ${text}` }))));
-  return [...game.habits.map((habit) => {
+  return [areaCard(), ...game.habits.map((habit) => {
     const { kept, days } = G.consistency(habit, now);
     const medals = G.badges(habit).map((n) => `🏅${n}`).join(' ');
     return el('div', { className: 'card' },
@@ -651,7 +696,8 @@ function bossCard(boss) {
       iconButton('✕', `Remove ${boss.name}`, () => remove(game.bosses, boss, 'It is deleted for good.'))),
     el('progress', { max: G.maxHp(boss), value: G.hp(boss) }),
     ...tasks,
-    ...(boss.escaped ? [button('Rematch', () => rematch(boss))] : []));
+    ...(boss.escaped ? [button('Rematch', () => rematch(boss))] : []),
+    ...(boss.won && !boss.kept ? [button('Keep it up with a habit', () => keepUp(boss.id), { className: 'plain' })] : []));
 }
 
 function penaltyRow() {
