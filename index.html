@@ -39,6 +39,8 @@
     .calendar i.part { background: #a9cf8f; }
     .calendar i.before { opacity: .35; }
     .head button { padding: 6px 10px; }
+    .goal { border: 2px solid var(--accent); margin-top: 20px; }
+    dialog input[type="checkbox"] { display: inline-block; width: 20px; height: 20px; margin: 0 8px 8px 0; }
     .row { display: flex; align-items: center; gap: 12px; margin: 8px 0; padding: 12px; border-radius: 12px; background: var(--card); }
     .row .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
     .row small { display: block; opacity: .7; }
@@ -57,8 +59,8 @@
   </header>
   <main>
     <nav id="tabs">
-      <button type="button" class="plain" data-tab="village">Village</button>
-      <button type="button" class="plain" data-tab="bosses">Bosses</button>
+      <button type="button" class="plain" data-tab="village">Today</button>
+      <button type="button" class="plain" data-tab="bosses">Goals</button>
       <button type="button" class="plain" data-tab="stats">Stats</button>
       <button type="button" class="plain" data-tab="shop">Shop</button>
     </nav>

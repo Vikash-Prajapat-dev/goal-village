@@ -1,11 +1,12 @@
 import * as art from './art.js';
 import * as G from './game.js';
 import * as C from './gcal.js';
+import * as P from './plan.js';
 import * as S from './sync.js';
 
 const KEY = 'goals_game_v1';
 const ICONS = ['💪', '📚', '🏃', '💧', '🧘', '😴', '💻', '🥗', '🚭', '📵'];
-const TITLES = { village: 'Add habit', bosses: 'New boss', shop: 'Add reward' };
+const TITLES = { village: 'Add habit', bosses: 'New goal', shop: 'Add reward' };
 const KINDS = { build: 'Do it', count: 'Measure it', quit: 'Quit it' };
 
 const $ = (id) => document.getElementById(id);
@@ -46,7 +47,7 @@ function scheduleSync() {
   syncTimer = setTimeout(sync, 1500);
 }
 
-const isEmpty = (g) => !g.habits.length && !g.bosses.length && g.coins === 0 && g.xp === 0;
+const isEmpty = (g) => !g.habits.length && !g.goals.length &&!g.bosses.length && g.coins === 0 && g.xp === 0;
 
 /** Replaces this device's village with the cloud copy, keeping the old one aside. */
 function adopt(remote) {
@@ -181,14 +182,99 @@ async function habitForm(habit) {
   });
 }
 
-async function bossForm(boss) {
+async function goalForm(goal) {
+  if (!goal && game.goals.length >= P.MAX_GOALS) {
+    alert(`${P.MAX_GOALS} year goals is the limit. Remove one to add another.`);
+    return;
+  }
+  const name = textField(goal?.name);
+  const main = el('input', { type: 'checkbox', checked: goal?.main ?? false });
+  if (!(await ask(goal ? 'Edit goal' : 'New year goal', [['Goal for the year', name], ['Main focus (pick 1 or 2)', main]]))) return;
+  const title = name.value.trim();
+  if (!title) return;
+  change(() => {
+    if (goal) Object.assign(goal, { name: title, main: main.checked });
+    else P.addGoal(game, title, main.checked, new Date());
+  });
+}
+
+function removeGoal(goal) {
+  if (!confirm(`Remove ${goal.name}? Its planned actions go. Its milestones are kept as separate bosses.`)) return;
+  change(() => P.removeGoal(game, goal));
+}
+
+/** The weekly ritual: choose this week's actions for each goal. */
+async function planForm() {
+  const week = P.planningWeek(new Date(), game.plans);
+  const current = game.plans[week];
+  const before = game.plans[G.addDays(week, -7)] ?? [];
+  // A new plan starts with what was left over.
+  const start = current ?? before.filter((i) => !P.isItemDone(game, i));
+  const chosen = new Set(start.map(P.itemKey));
+  const fields = [];
+  const readers = [];
+  for (const goal of game.goals) {
+    const milestones = game.bosses.filter((b) => b.goalId === goal.id && G.isActive(b));
+    const boxes = [];
+    for (const boss of milestones) {
+      for (const task of boss.tasks.filter((t) => !t.done)) {
+        const entry = { goalId: goal.id, bossId: boss.id, title: task.title };
+        const box = el('input', { type: 'checkbox', checked: chosen.has(P.itemKey(entry)) });
+        boxes.push({ entry, box });
+      }
+    }
+    const offered = new Set(boxes.map((b) => P.itemKey(b.entry)));
+    const own = start.filter((i) => i.goalId === goal.id && !i.done && !offered.has(P.itemKey(i)) && !i.bossId);
+    const text = el('textarea', { rows: 3, placeholder: 'One action per line', value: own.map((i) => i.title).join('\n') });
+    fields.push([`${goal.main ? '⭐ ' : ''}${goal.name}`, text], ...boxes.map((b) => [`${b.entry.title} (milestone)`, b.box]));
+    readers.push(() => [
+      ...text.value.split('\n').map((l) => l.trim()).filter(Boolean).map((title) => ({ goalId: goal.id, title })),
+      ...boxes.filter((b) => b.box.checked).map((b) => b.entry),
+    ]);
+  }
+  const review = before.length ? ` • last week ${before.filter((i) => P.isItemDone(game, i)).length}/${before.length} done` : '';
+  if (!(await ask(`Week of ${week}${review}`, fields))) return;
+  change(() => P.savePlan(game, week, readers.flatMap((read) => read())));
+}
+
+function toggleItem(item) {
+  let allowed = true;
+  change(() => (allowed = P.toggleItem(game, item, new Date())));
+  if (!allowed) alert('This can no longer be undone.');
+}
+
+function goalWork() {
+  if (!game.goals.length) return [];
+  const now = new Date();
+  const week = P.planningWeek(now, game.plans);
+  const planned = Boolean(game.plans[week]);
+  const next = planned && week > G.dayOf(now);
+  const nothing = next
+    ? `Next week is planned: ${game.plans[week].length} actions, starting Monday.`
+    : 'No open actions for this week.';
+  const rows = P.todayItems(game, now).map((item) =>
+    el('label', { className: 'row' },
+      el('input', { type: 'checkbox', checked: P.isItemDone(game, item), onchange: () => toggleItem(item) }),
+      el('div', { className: 'grow' }, item.title,
+        el('small', { textContent: game.goals.find((g) => g.id === item.goalId)?.name ?? '' }))));
+  return [
+    el('h3', { textContent: "Today's goal work" }),
+    ...rows,
+    ...(rows.length ? [] : [el('p', { className: 'empty', textContent: nothing })]),
+    el('nav', {}, button(planned ? 'Edit week plan' : 'Plan your week', planForm, { className: planned ? 'plain' : '' })),
+    ...(game.habits.length ? [el('h3', { textContent: 'Habits' })] : []),
+  ];
+}
+
+async function bossForm(boss, goalId) {
+  const partOf = select([['', 'None'], ...game.goals.map((g) => [g.id, g.name])], boss?.goalId ?? goalId ?? '');
   const name = textField(boss?.name);
   const deadline = dateField(boss?.deadline);
   const tasks = el('textarea', { rows: 4, required: true, placeholder: 'One task on each line', value: boss?.tasks.map((t) => t.title).join('\n') ?? '' });
   const habit = select([['', 'None'], ...game.habits.map((h) => [h.id, `${h.icon} ${h.name}`])], boss?.habitId ?? '');
   const fields = boss?.won
     ? [['Name', name]]
-    : [['Big goal', name], ['Deadline', deadline], ['Tasks', tasks], ['Habit that also attacks it', habit]];
+    : [['Milestone', name], ['Deadline', deadline], ['Tasks', tasks], ['Part of year goal', partOf], ['Habit that also attacks it', habit]];
   // An escaped boss keeps its old date until the rematch.
   if (boss?.escaped) deadline.min = '';
   if (!(await ask(boss ? 'Edit boss' : 'New boss', fields))) return;
@@ -198,6 +284,7 @@ async function bossForm(boss) {
   change(() => {
     if (boss) G.editBoss(game, boss, { name: title, deadline: deadline.value, titles, habitId: habit.value }, new Date());
     else G.addBoss(game, title, deadline.value, titles, habit.value, new Date());
+    if (!boss?.won) (boss ?? game.bosses.at(-1)).goalId = partOf.value || null;
   });
 }
 
@@ -424,14 +511,34 @@ function villageView() {
     : el('div', { className: 'village', textContent: 'Your village is empty. Add a habit to pitch the first tent.' });
   const attacking = game.bosses.filter(G.isActive).map((b) =>
     button(`🐉 ${b.name}  ❤️ ${G.hp(b)}  •  due ${b.deadline}`, () => show('bosses'), { className: 'alert' }));
-  return [village, ...attacking, ...game.habits.map(habitRow)];
+  return [village, ...attacking, ...goalWork(), ...game.habits.map(habitRow)];
 }
 
-function bossView() {
-  if (!game.bosses.length) {
-    return [el('p', { className: 'empty', textContent: 'No bosses yet. Turn a big goal with a deadline into one.' })];
-  }
-  return [...game.bosses].sort((a, b) => a.won - b.won || a.deadline.localeCompare(b.deadline)).map(bossCard);
+const inOrder = (bosses) => [...bosses].sort((a, b) => a.won - b.won || a.deadline.localeCompare(b.deadline)).map(bossCard);
+
+function goalsView() {
+  const sections = game.goals.flatMap((goal) => {
+    const milestones = game.bosses.filter((b) => b.goalId === goal.id);
+    const won = milestones.filter((b) => b.won).length;
+    const active = milestones.some(G.isActive);
+    return [
+      el('div', { className: 'card goal' },
+        el('div', { className: 'head' },
+          el('span', { className: 'icon', textContent: goal.main ? '⭐' : '🏰' }),
+          el('div', { className: 'grow' }, goal.name,
+            el('small', { textContent: `${won} of ${milestones.length} milestones won${active ? '' : ' • add the next one'}` })),
+          iconButton('✎', `Edit ${goal.name}`, () => goalForm(goal)),
+          iconButton('✕', `Remove ${goal.name}`, () => removeGoal(goal))),
+        button('New milestone', () => bossForm(undefined, goal.id), { className: active ? 'plain' : '' })),
+      ...inOrder(milestones),
+    ];
+  });
+  const others = game.bosses.filter((b) => !game.goals.some((g) => g.id === b.goalId));
+  return [
+    ...(game.goals.length ? sections : [el('p', { className: 'empty', textContent: 'Add 3 to 5 goals for the year, then give each a first milestone.' })]),
+    ...(others.length ? [el('h3', { textContent: 'Other bosses' }), ...inOrder(others)] : []),
+    el('nav', {}, button('New boss without a goal', () => bossForm(), { className: 'plain' })),
+  ];
 }
 
 function syncCard() {
@@ -467,7 +574,7 @@ function shopView() {
   return [...locked, ...rewards, penalty, ...calendarCard(), ...syncCard(), backup];
 }
 
-const VIEWS = { village: villageView, bosses: bossView, stats: statsView, shop: shopView };
+const VIEWS = { village: villageView, bosses: goalsView, stats: statsView, shop: shopView };
 
 function render() {
   $('stats').textContent = `Level ${G.level(game)}  •  🪙 ${game.coins}  •  ❄️ ${game.freezes}`;
@@ -491,7 +598,7 @@ function refresh() {
   render();
 }
 
-$('add').onclick = () => ({ village: habitForm, bosses: bossForm, shop: rewardForm })[tab]();
+$('add').onclick = () => ({ village: habitForm, bosses: goalForm, shop: rewardForm })[tab]();
 for (const b of $('tabs').children) b.onclick = () => show(b.dataset.tab);
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && !$('dialog').open) {

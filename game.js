@@ -30,7 +30,9 @@ export const freshGame = (now) => ({
   settled: addDays(dayOf(now), -1),
   habits: [],
   bosses: [],
-  rewards: [{ name: 'Movie night', cost: 100 }],
+  goals: [],
+  plans: {},
+  rewards:[{ name: 'Movie night', cost: 100 }],
   coins: 0,
   xp: 0,
   freezes: 0,
@@ -51,6 +53,8 @@ function normalise(h) {
 /** Fills in what older saves and backups do not have yet. */
 export function upgrade(game) {
   game.bosses ??= [];
+  game.goals ??= [];
+  game.plans ??= {};
   for (const h of game.habits) {
     h.id ??= newId();
     normalise(h);
@@ -78,6 +82,9 @@ export function parseBackup(text) {
     all(data.habits, (h) => isText(h.name) && isText(h.icon) && isDate(h.created) && [h.streak, h.best, h.misses].every(isCount) &&
       (h.log === undefined || (h.log !== null && typeof h.log === 'object'))) &&
     all(data.rewards, (r) => isText(r.name) && isCount(r.cost)) &&
+    all(data.goals ?? [], (g) => isText(g.id) && isText(g.name) && isDate(g.created)) &&
+    typeof (data.plans ?? {}) === 'object' &&
+    Object.values(data.plans ?? {}).every((week) => all(week, (i) => isText(i.title) && isText(i.goalId))) &&
     all(data.bosses ?? [], (b) => isText(b.name) && isDate(b.deadline) && isCount(b.damage) && all(b.tasks, (t) => isText(t.title)));
   if (!valid) throw new Error('This file is not a Goal Village backup.');
   return upgrade(data);

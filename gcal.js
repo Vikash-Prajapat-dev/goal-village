@@ -1,6 +1,6 @@
 // Writes habit reminders and boss deadlines to a Google Calendar of the app's own.
 import { GOOGLE_CLIENT_ID } from './config.js';
-import { addDays, isActive } from './game.js';
+import { addDays, isActive, weekStart } from './game.js';
 
 // Limits the app to calendars it created itself.
 const SCOPE = 'https://www.googleapis.com/auth/calendar.app.created';
@@ -65,7 +65,20 @@ export function eventsFor(game, timeZone) {
     // 900 minutes before midnight is 09:00 the day before.
     reminders: { useDefault: false, overrides: [{ method: 'popup', minutes: 900 }] },
   }));
-  return [...habits, ...bosses].map((e) => ({ ...e, status: 'confirmed', extendedProperties: TAG }));
+  const planning = [];
+  if (game.goals?.length) {
+    // The Sunday of the week the first goal was made.
+    const at = { dateTime: `${addDays(weekStart(game.goals[0].created), 6)}T18:00:00`, timeZone };
+    planning.push({
+      id: eventId('p', 'week'),
+      summary: '🗓️ Plan your week',
+      start: at,
+      end: at,
+      recurrence: ['RRULE:FREQ=WEEKLY'],
+      reminders: { useDefault: false, overrides: [{ method: 'popup', minutes: 0 }] },
+    });
+  }
+  return [...habits, ...bosses, ...planning].map((e) => ({ ...e, status: 'confirmed', extendedProperties: TAG }));
 }
 
 async function call(token, path, method = 'GET', body) {
