@@ -1,6 +1,9 @@
 // Writes habit reminders and boss deadlines to a Google Calendar of the app's own.
 import { GOOGLE_CLIENT_ID } from './config.js';
-import { addDays, isActive, weekStart } from './game.js';
+import { addDays, dayOf, isActive, weekStart, weekday } from './game.js';
+import { isItemDone } from './plan.js';
+
+const BYDAY = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
 // Limits the app to calendars it created itself.
 const SCOPE = 'https://www.googleapis.com/auth/calendar.app.created';
@@ -43,19 +46,33 @@ export const eventId = (prefix, id) =>
   `gv${prefix}${[...new TextEncoder().encode(id)].map((b) => b.toString(16).padStart(2, '0')).join('')}`;
 
 /** The events the calendar should hold right now. */
-export function eventsFor(game, timeZone) {
+export function eventsFor(game, timeZone, now = new Date()) {
+  const isTime = (v) => /^([01]\d|2[0-3]):[0-5]\d$/.test(v);
+  const popup = { useDefault: false, overrides: [{ method: 'popup', minutes: 0 }] };
   const habits = game.habits.map((h) => {
-    const time = /^([01]\d|2[0-3]):[0-5]\d$/.test(h.remindAt) ? h.remindAt : '20:00';
-    const at = { dateTime: `${h.created}T${time}:00`, timeZone };
+    const time = isTime(h.remindAt) ? h.remindAt : '20:00';
+    const off = h.offDays ?? [];
+    let first = h.created;
+    while (off.includes(weekday(first))) first = addDays(first, 1);
+    const at = { dateTime: `${first}T${time}:00`, timeZone };
+    const days = BYDAY.filter((_, i) => !off.includes(i));
     return {
       id: eventId('h', h.id),
-      summary: `${h.icon} ${h.name}`,
+      summary: `${h.icon} ${h.name}${h.cue ? ` (${h.cue})` : ''}`,
       start: at,
       end: at,
-      recurrence: ['RRULE:FREQ=DAILY'],
-      reminders: { useDefault: false, overrides: [{ method: 'popup', minutes: 0 }] },
+      recurrence: [off.length ? `RRULE:FREQ=WEEKLY;BYDAY=${days.join(',')}` : 'RRULE:FREQ=DAILY'],
+      reminders: popup,
     };
   });
+  // Open actions of this week that have a time, on the day they are due.
+  const today = dayOf(now);
+  const actions = (game.plans?.[weekStart(today)] ?? [])
+    .filter((i) => isTime(i.time) && !isItemDone(game, i))
+    .map((i) => {
+      const at = { dateTime: `${i.day > today ? i.day : today}T${i.time}:00`, timeZone };
+      return { id: eventId('a', i.id), summary: `🎯 ${i.title}`, start: at, end: at, recurrence: [], reminders: popup };
+    });
   const bosses = game.bosses.filter(isActive).map((b) => ({
     id: eventId('b', b.id),
     summary: `🐉 Deadline: ${b.name}`,
@@ -78,7 +95,7 @@ export function eventsFor(game, timeZone) {
       reminders: { useDefault: false, overrides: [{ method: 'popup', minutes: 0 }] },
     });
   }
-  return [...habits, ...bosses, ...planning].map((e) => ({ ...e, status: 'confirmed', extendedProperties: TAG }));
+  return [...habits, ...actions, ...bosses, ...planning].map((e) => ({ ...e, status: 'confirmed', extendedProperties: TAG }));
 }
 
 async function call(token, path, method = 'GET', body) {

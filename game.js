@@ -7,7 +7,12 @@ export const MISSES_TO_RUIN = 3;
 export const XP_PER_LEVEL = 100;
 export const HP_PER_TASK = 30;
 export const HABIT_HIT = 5;
+export const PAY = { normal: COINS_PER_CHECK, hard: 15, max: 20 };
+export const BADGES = [3, 7, 30, 100];
+export const BONUS = 10;
+export const LOOT_COINS = 20;
 const LOG_DAYS = 400;
+const MISS_DAYS = 21;
 
 const pad = (n) => String(n).padStart(2, '0');
 
@@ -32,6 +37,8 @@ export const freshGame = (now) => ({
   bosses: [],
   goals: [],
   plans: {},
+  reviews: {},
+  holidays: [],
   rewards:[{ name: 'Movie night', cost: 100 }],
   coins: 0,
   xp: 0,
@@ -48,6 +55,13 @@ function normalise(h) {
   h.perWeek = h.kind === 'quit' ? 7 : wholeBetween(h.perWeek, 1, 7, 7);
   h.target = h.kind === 'count' ? wholeBetween(h.target, 1, 100000, 1) : 1;
   h.unit = typeof h.unit === 'string' ? h.unit : '';
+  h.difficulty = Object.hasOwn(PAY, h.difficulty) ? h.difficulty : 'normal';
+  // Seven days off would leave nothing to do, so that is ignored.
+  const off = Array.isArray(h.offDays) ? [...new Set(h.offDays)].filter((d) => Number.isInteger(d) && d >= 0 && d <= 6) : [];
+  h.offDays = off.length < 7 ? off : [];
+  h.minimum = h.kind === 'build' && typeof h.minimum === 'string' ? h.minimum : '';
+  h.cue = typeof h.cue === 'string' ? h.cue : '';
+  h.missed = Array.isArray(h.missed) ? h.missed : [];
 }
 
 /** Fills in what older saves and backups do not have yet. */
@@ -55,6 +69,8 @@ export function upgrade(game) {
   game.bosses ??= [];
   game.goals ??= [];
   game.plans ??= {};
+  game.reviews ??= {};
+  game.holidays ??= [];
   for (const h of game.habits) {
     h.id ??= newId();
     normalise(h);
@@ -84,6 +100,8 @@ export function parseBackup(text) {
     all(data.rewards, (r) => isText(r.name) && isCount(r.cost)) &&
     all(data.goals ?? [], (g) => isText(g.id) && isText(g.name) && isDate(g.created)) &&
     typeof (data.plans ?? {}) === 'object' &&
+    typeof (data.reviews ?? {}) === 'object' &&
+    all(data.holidays ?? [], (h) => isText(h.name) && isDate(h.from) && isDate(h.to)) &&
     Object.values(data.plans ?? {}).every((week) => all(week, (i) => isText(i.title) && isText(i.goalId))) &&
     all(data.bosses ?? [], (b) => isText(b.name) && isDate(b.deadline) && isCount(b.damage) && all(b.tasks, (t) => isText(t.title)));
   if (!valid) throw new Error('This file is not a Goal Village backup.');
@@ -216,10 +234,37 @@ function damage(game, habit) {
   if (habit.misses >= MISSES_TO_RUIN) game.penaltyDue = true;
 }
 
-/** A missed day or week costs a freeze if there is a streak to protect. */
-function miss(game, habit) {
+export const isHoliday = (game, day) => game.holidays.some((x) => x.from <= day && day <= x.to);
+
+/** A weekly off day of this habit, or a holiday for all of them. */
+export const isOff = (game, habit, day) => habit.offDays.includes(weekday(day)) || isHoliday(game, day);
+
+/** Whether a finished day, or the week ending on it, needs no penalty. */
+function excused(game, h, day) {
+  if (h.perWeek === 7) return isOff(game, h, day) || (h.log[day] ?? 0) >= 0.5;
+  let possible = 0;
+  let kept = 0;
+  for (let d = weekStart(day); d <= day; d = addDays(d, 1)) {
+    if (d > h.created && !isOff(game, h, d)) possible++;
+    if ((h.log[d] ?? 0) >= 0.5) kept++;
+  }
+  return kept >= Math.min(h.perWeek, possible);
+}
+
+/**
+ * One miss only warns. A second in a row costs a freeze if there is a streak
+ * to protect, and otherwise ends it.
+ */
+function miss(game, habit, day) {
+  const entry = { day, streak: habit.streak, misses: habit.misses, froze: false };
+  habit.missed = [...habit.missed.filter((m) => m.day > addDays(day, -MISS_DAYS)), entry];
+  if (habit.misses === 0) {
+    habit.misses = 1;
+    return;
+  }
   if (habit.streak > 0 && game.freezes > 0) {
     game.freezes--;
+    entry.froze = true;
     return;
   }
   habit.streak = 0;
@@ -229,20 +274,46 @@ function miss(game, habit) {
 function settleDay(game, h, day) {
   if (h.perWeek < 7) {
     // Weekly habits are judged once, on Sunday.
-    if (weekday(day) !== 0) return;
-    const monday = weekStart(day);
-    let possible = 0;
-    for (let d = monday; d <= day; d = addDays(d, 1)) if (d > h.created) possible++;
-    if (weekDone(h, day) < Math.min(h.perWeek, possible)) miss(game, h);
+    if (weekday(day) === 0 && !excused(game, h, day)) miss(game, h, day);
     return;
   }
   // A habit's first day is a grace day.
   if (h.created >= day) return;
   if (h.doneOn && h.doneOn >= day) return;
   if (h.slipOn === day) return;
-  // Reaching half of a measured goal protects the streak, without paying coins.
-  if ((h.log[day] ?? 0) >= 0.5) return;
-  miss(game, h);
+  // The minimum version, or half of a measured goal, protects the streak without paying coins.
+  if ((h.log[day] ?? 0) >= 0.5) {
+    h.misses = 0;
+    return;
+  }
+  if (!isOff(game, h, day)) miss(game, h, day);
+}
+
+/** Takes back misses that a holiday added afterwards now covers. */
+function forgive(game, h) {
+  const wrong = h.missed.filter((m) => excused(game, h, m.day));
+  if (!wrong.length) return false;
+  const first = wrong[0];
+  const stillMissed = h.missed.some((m) => m.day > first.day && !wrong.includes(m));
+  game.freezes = Math.min(MAX_FREEZES, game.freezes + wrong.filter((m) => m.froze).length);
+  h.missed = h.missed.filter((m) => !wrong.includes(m));
+  if (stillMissed) return true;
+  if (h.doneOn && h.doneOn > first.day) {
+    // Checked in since: give the old streak back only if it had been reset.
+    if (wrong.some((m) => m.misses > 0 && !m.froze)) h.streak += first.streak;
+    h.best = Math.max(h.best, h.streak);
+  } else {
+    h.streak = first.streak;
+    h.misses = first.misses;
+  }
+  return true;
+}
+
+export function addHoliday(game, name, from, to, now) {
+  settle(game, now);
+  game.holidays.push({ id: newId(), name, from, to: to < from ? from : to });
+  const forgiven = game.habits.map((h) => forgive(game, h)).includes(true);
+  if (forgiven && !game.habits.some((h) => condition(h) === 'ruined')) game.penaltyDue = false;
 }
 
 function strikeOverdueBosses(game, today) {
@@ -263,12 +334,37 @@ export function settle(game, now) {
   strikeOverdueBosses(game, today);
 }
 
+/** A reward now and then. Fixed by habit and date, so undoing cannot reroll it. */
+export const loot = {
+  roll: (habit, day) => [...`${habit.id}${day}`].reduce((sum, c) => (sum * 31 + c.charCodeAt(0)) % 9973, 7) % 10 === 0,
+};
+
+/** Restarting pays extra, and double on a Monday or the 1st. */
+export function comebackBonus(habit, day) {
+  if (habit.streak > 0 || habit.misses === 0) return 0;
+  return weekday(day) === 1 || day.endsWith('-01') ? BONUS * 2 : BONUS;
+}
+
+export const badges = (habit) => BADGES.filter((n) => habit.best >= n);
+
+/** Marks or unmarks today's minimum version of a habit. */
+export function toggleMinimum(game, habit, now) {
+  settle(game, now);
+  const today = dayOf(now);
+  if (!habit.minimum || isDone(habit, now)) return;
+  if (habit.log[today]) delete habit.log[today];
+  else habit.log[today] = 0.5;
+}
+
 export function check(game, habit, now) {
   settle(game, now);
   if (isDone(habit, now) || slipped(habit, now)) return;
   const today = dayOf(now);
   const { streak, best, misses, doneOn } = habit;
-  const before = { streak, best, misses, doneOn, freeze: false, hits: [] };
+  const comeback = comebackBonus(habit, today);
+  const lucky = loot.roll(habit, today) ? LOOT_COINS : 0;
+  const pay = PAY[habit.difficulty] + comeback + lucky;
+  const before = { streak, best, misses, doneOn, pay, freeze: false, hits: [] };
   habit.doneOn = today;
   habit.log[today] = 1;
   for (const d of Object.keys(habit.log)) if (d < addDays(today, -LOG_DAYS)) delete habit.log[d];
@@ -279,8 +375,8 @@ export function check(game, habit, now) {
     game.freezes++;
     before.freeze = true;
   }
-  game.coins += COINS_PER_CHECK;
-  game.xp += XP_PER_CHECK;
+  game.coins += pay;
+  game.xp += pay;
   for (const boss of game.bosses) {
     if (!isActive(boss) || boss.habitId !== habit.id) continue;
     // Habits can take at most half of a boss, so its tasks still matter.
@@ -291,18 +387,21 @@ export function check(game, habit, now) {
     claimVictory(game, boss);
   }
   habit.undo = before;
+  const badge = habit.streak > best && BADGES.includes(habit.streak) ? habit.streak : 0;
+  return { pay, comeback, loot: lucky, badge };
 }
 
 /** Reverts today's check-in. Refused once its coins have been spent. */
 export function uncheck(game, habit, now) {
   const before = habit.undo;
-  if (!isDone(habit, now) || !before || game.coins < COINS_PER_CHECK) return false;
-  const { freeze, hits = [], ...previous } = before;
+  const paid = before?.pay ?? COINS_PER_CHECK;
+  if (!isDone(habit, now) || !before || game.coins < paid) return false;
+  const { freeze, hits = [], pay, ...previous } = before;
   Object.assign(habit, previous, { undo: null });
   delete habit.log[dayOf(now)];
   if (freeze && game.freezes > 0) game.freezes--;
-  game.coins -= COINS_PER_CHECK;
-  game.xp -= XP_PER_CHECK;
+  game.coins -= paid;
+  game.xp -= paid;
   for (const { boss: id, hit } of hits) {
     const boss = game.bosses.find((b) => b.id === id);
     if (boss && !boss.won) boss.damage = Math.max(0, boss.damage - hit);

@@ -8,6 +8,10 @@ const KEY = 'goals_game_v1';
 const ICONS = ['💪', '📚', '🏃', '💧', '🧘', '😴', '💻', '🥗', '🚭', '📵'];
 const TITLES = { village: 'Add habit', bosses: 'New goal', shop: 'Add reward' };
 const KINDS = { build: 'Do it', count: 'Measure it', quit: 'Quit it' };
+const DIFFICULTY = { normal: 'Normal (10 coins)', hard: 'Hard (15 coins)', max: 'Very hard (20 coins)' };
+const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+// Enough to add a festival after the fact.
+const LATE_DAYS = 14;
 
 const $ = (id) => document.getElementById(id);
 let game;
@@ -130,12 +134,14 @@ function signOut() {
 function ask(title, fields) {
   const dialog = $('dialog');
   $('dialog-title').textContent = title;
-  $('dialog-fields').replaceChildren(...fields.map(([label, input]) => el('label', {}, label, input)));
+  $('dialog-fields').replaceChildren(...fields.map(([label, input]) =>
+    // A group of boxes is not one label, or tapping any text would tick the first box.
+    el(input.tagName === 'DIV' ? 'div' : 'label', {}, label, input)));
   dialog.returnValue = '';
   dialog.showModal();
   return new Promise((resolve) => {
     dialog.onclose = () =>
-      resolve(dialog.returnValue === 'ok' ? fields.map(([, input]) => input.value.trim()) : null);
+      resolve(dialog.returnValue === 'ok' ? fields.map(([, input]) => input.value?.trim?.() ?? '') : null);
   });
 }
 
@@ -163,19 +169,39 @@ async function habitForm(habit) {
   const perWeek = select([7, 6, 5, 4, 3, 2, 1].map((n) => [String(n), n === 7 ? 'Every day' : `${n} days a week`]), String(habit?.perWeek ?? 7));
   const target = numberField(habit?.target ?? 8);
   const unit = el('input', { value: habit?.unit ?? '', maxLength: 16, placeholder: 'glasses, pages, minutes' });
+  const minimum = el('input', { value: habit?.minimum ?? '', maxLength: 40, placeholder: '2 pages' });
+  const difficulty = select(Object.entries(DIFFICULTY), habit?.difficulty ?? 'normal');
+  const time = el('input', { type: 'time', value: habit?.remindAt ?? '' });
+  const cue = el('input', { value: habit?.cue ?? '', maxLength: 40, placeholder: 'After breakfast, at my desk' });
+  const offBoxes = [1, 2, 3, 4, 5, 6, 0].map((day) =>
+    [day, el('input', { type: 'checkbox', checked: habit?.offDays.includes(day) ?? false })]);
+  const offDays = el('div', {}, ...offBoxes.map(([day, box]) => el('label', { className: 'day' }, box, DAY_NAMES[day].slice(0, 3))));
   const result = ask(habit ? 'Edit habit' : 'New habit', [
     ['Type', kind], ['Name', name], ['Icon', icon], ['How often', perWeek], ['Daily target', target], ['Unit', unit],
+    ['Weekly days off (no penalty)', offDays], ['Minimum version for a bad day', minimum], ['Difficulty', difficulty],
+    ['Time (optional)', time], ['When or where (optional)', cue],
   ]);
   const showRelevant = () => {
     perWeek.parentElement.hidden = kind.value === 'quit';
     target.parentElement.hidden = unit.parentElement.hidden = kind.value !== 'count';
+    minimum.parentElement.hidden = kind.value !== 'build';
   };
   kind.onchange = showRelevant;
   showRelevant();
   const values = await result;
   if (!values || !values[1]) return;
   const [type, title, picture, days, amount, measure] = values;
-  const options = { kind: type, perWeek: Number(days), target: Number(amount), unit: measure };
+  const options = {
+    kind: type,
+    perWeek: Number(days),
+    target: Number(amount),
+    unit: measure,
+    offDays: offBoxes.filter(([, box]) => box.checked).map(([day]) => day),
+    minimum: minimum.value.trim(),
+    difficulty: difficulty.value,
+    remindAt: time.value || undefined,
+    cue: cue.value.trim(),
+  };
   change(() => {
     if (habit) G.editHabit(game, habit, { ...options, name: title, icon: picture }, new Date());
     else G.addHabit(game, title, picture, new Date(), options);
@@ -189,12 +215,16 @@ async function goalForm(goal) {
   }
   const name = textField(goal?.name);
   const main = el('input', { type: 'checkbox', checked: goal?.main ?? false });
-  if (!(await ask(goal ? 'Edit goal' : 'New year goal', [['Goal for the year', name], ['Main focus (pick 1 or 2)', main]]))) return;
+  const why = el('input', { value: goal?.why ?? '', maxLength: 120, placeholder: 'So that I can…' });
+  const target = el('input', { value: goal?.quarter?.target ?? '', maxLength: 80, placeholder: 'Finish 3 modules' });
+  const fields = [['Goal for the year', name], ['Why it matters to you', why], ['Target for the next 12 weeks', target], ['Main focus (pick 1 or 2)', main]];
+  if (!(await ask(goal ? 'Edit goal' : 'New year goal', fields))) return;
   const title = name.value.trim();
   if (!title) return;
   change(() => {
-    if (goal) Object.assign(goal, { name: title, main: main.checked });
-    else P.addGoal(game, title, main.checked, new Date());
+    const saved = goal ?? P.addGoal(game, title, main.checked, new Date());
+    Object.assign(saved, { name: title, main: main.checked, why: why.value.trim() });
+    P.setTarget(saved, target.value.trim(), new Date());
   });
 }
 
@@ -225,10 +255,14 @@ async function planForm() {
     }
     const offered = new Set(boxes.map((b) => P.itemKey(b.entry)));
     const own = start.filter((i) => i.goalId === goal.id && !i.done && !offered.has(P.itemKey(i)) && !i.bossId);
-    const text = el('textarea', { rows: 3, placeholder: 'One action per line', value: own.map((i) => i.title).join('\n') });
-    fields.push([`${goal.main ? '⭐ ' : ''}${goal.name}`, text], ...boxes.map((b) => [`${b.entry.title} (milestone)`, b.box]));
+    const text = el('textarea', {
+      rows: 3,
+      placeholder: 'One action per line. Add a time in front if you like: 7:00 Write',
+      value: own.map((i) => (i.time ? `${i.time} ${i.title}` : i.title)).join('\n'),
+    });
+    fields.push([`${goal.main ? '⭐ ' : ''}${goal.name}${goal.why ? ` (why: ${goal.why})` : ''}`, text], ...boxes.map((b) => [`${b.entry.title} (milestone)`, b.box]));
     readers.push(() => [
-      ...text.value.split('\n').map((l) => l.trim()).filter(Boolean).map((title) => ({ goalId: goal.id, title })),
+      ...text.value.split('\n').map((l) => l.trim()).filter(Boolean).map((line) => ({ goalId: goal.id, ...P.parseAction(line) })),
       ...boxes.filter((b) => b.box.checked).map((b) => b.entry),
     ]);
   }
@@ -252,18 +286,87 @@ function goalWork() {
   const nothing = next
     ? `Next week is planned: ${game.plans[week].length} actions, starting Monday.`
     : 'No open actions for this week.';
-  const rows = P.todayItems(game, now).map((item) =>
-    el('label', { className: 'row' },
-      el('input', { type: 'checkbox', checked: P.isItemDone(game, item), onchange: () => toggleItem(item) }),
-      el('div', { className: 'grow' }, item.title,
-        el('small', { textContent: game.goals.find((g) => g.id === item.goalId)?.name ?? '' }))));
+  const rows = P.todayItems(game, now).map((item) => {
+    const done = P.isItemDone(game, item);
+    const top = P.isTop(game, item, now);
+    const notes = [top ? `Top action +${P.TOP_BONUS}` : '', item.time, game.goals.find((g) => g.id === item.goalId)?.name];
+    return el('div', { className: top ? 'row top' : 'row' },
+      el('input', { type: 'checkbox', checked: done, onchange: () => toggleItem(item), ariaLabel: `Done: ${item.title}` }),
+      el('div', { className: 'grow' }, item.title, el('small', { textContent: notes.filter(Boolean).join('  •  ') })),
+      ...(done
+        ? []
+        : [iconButton(top ? '★' : '☆', `Top action today: ${item.title}`, () => change(() => P.setTop(game, item, new Date()))),
+           ...(G.weekday(G.dayOf(now)) === 0
+             ? []
+             : [iconButton('→', `Move ${item.title} to tomorrow`, () => change(() => P.moveToTomorrow(game, item, new Date())))])]));
+  });
   return [
     el('h3', { textContent: "Today's goal work" }),
+    ...(P.reviewDue(game, now) ? [button('📝 Do your weekly review', reviewForm, { className: 'alert' })] : []),
     ...rows,
     ...(rows.length ? [] : [el('p', { className: 'empty', textContent: nothing })]),
-    el('nav', {}, button(planned ? 'Edit week plan' : 'Plan your week', planForm, { className: planned ? 'plain' : '' })),
+    el('nav', {},
+      button(planned ? 'Edit week plan' : 'Plan your week', planForm, { className: planned ? 'plain' : '' }),
+      button('Weekly review', reviewForm, { className: 'plain' })),
     ...(game.habits.length ? [el('h3', { textContent: 'Habits' })] : []),
   ];
+}
+
+async function reviewForm() {
+  const week = P.reviewWeek(game, new Date());
+  const { done, planned, percent } = P.score(game, week);
+  const last = game.reviews[week] ?? {};
+  const area = (value) => el('textarea', { rows: 2, maxLength: 300, value: value ?? '' });
+  const fields = [['What worked?', area(last.worked)], ['What got in the way?', area(last.blocked)], ['One change for next week', area(last.change)]];
+  const whys = game.goals.filter((g) => g.why).map((g) => `${g.name}: ${g.why}`);
+  const reminder = whys.length ? [['Why you are doing this', el('div', {}, ...whys.map((w) => el('small', { textContent: w })))]] : [];
+  const title = planned ? `Week of ${week}: ${done}/${planned} done (${percent}%)` : `Week of ${week}`;
+  const values = await ask(title, [...reminder, ...fields]);
+  if (!values) return;
+  const [worked, blocked, next] = values.slice(reminder.length);
+  change(() => (game.reviews[week] = { worked, blocked, change: next }));
+}
+
+async function holidayForm() {
+  const today = G.dayOf(new Date());
+  const name = textField('Holiday');
+  const day = () => el('input', { type: 'date', value: today, min: G.addDays(today, -LATE_DAYS), required: true });
+  const from = day();
+  const to = day();
+  from.onchange = () => {
+    if (to.value < from.value) to.value = from.value;
+  };
+  const values = await ask('Days off: no missed days', [['Reason (festival, illness, travel)', name], ['From', from], ['To', to]]);
+  if (values && values[1] && values[2]) change(() => G.addHoliday(game, values[0] || 'Holiday', values[1], values[2], new Date()));
+}
+
+function holidayCard() {
+  const today = G.dayOf(new Date());
+  const upcoming = game.holidays.filter((h) => h.to >= today).sort((a, b) => a.from.localeCompare(b.from));
+  return el('div', { className: 'card' },
+    el('strong', { textContent: '🌴 Days off' }),
+    el('small', { textContent: 'For festivals, illness or travel. Missed habits do not count. You can still tick them.' }),
+    ...upcoming.map((h) =>
+      el('div', { className: 'head' },
+        el('div', { className: 'grow' }, h.name, el('small', { textContent: h.from === h.to ? h.from : `${h.from} to ${h.to}` })),
+        iconButton('✕', `Remove ${h.name}`, () => remove(game.holidays, h, 'Missed days count again from today.')))),
+    el('nav', {}, button('Add days off', holidayForm, { className: 'plain' })));
+}
+
+/** A short message after something good happens. */
+function celebrate(result) {
+  if (!result) return;
+  const parts = [
+    result.badge ? `🏅 ${result.badge}-day streak badge!` : '',
+    result.comeback ? `💫 Comeback bonus +${result.comeback}` : '',
+    result.loot ? `🎁 Surprise loot +${result.loot}` : '',
+  ].filter(Boolean);
+  if (!parts.length) return;
+  const toast = $('toast');
+  toast.textContent = parts.join('  •  ');
+  toast.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => (toast.hidden = true), 5000);
 }
 
 async function bossForm(boss, goalId) {
@@ -375,16 +478,32 @@ const spent = () => alert('Too late to undo: those coins are spent.');
 
 function toggle(habit) {
   const now = new Date();
-  if (!G.isDone(habit, now)) return change(() => G.check(game, habit, now));
+  if (!G.isDone(habit, now)) {
+    let result;
+    change(() => (result = G.check(game, habit, now)));
+    return celebrate(result);
+  }
   let undone = false;
   change(() => (undone = G.uncheck(game, habit, now)));
   if (!undone) spent();
 }
 
 function count(habit, delta) {
+  const now = new Date();
+  const was = G.isDone(habit, now);
+  const coins = game.coins;
+  const { best, streak, misses } = habit;
   let allowed = true;
-  change(() => (allowed = G.addCount(game, habit, delta, new Date())));
-  if (!allowed) spent();
+  change(() => (allowed = G.addCount(game, habit, delta, now)));
+  if (!allowed) return spent();
+  if (was || !G.isDone(habit, now)) return;
+  // addCount does not report what the check-in paid, so it is worked out here.
+  const comeback = G.comebackBonus({ streak, misses }, G.dayOf(now));
+  celebrate({
+    comeback,
+    loot: game.coins - coins - G.PAY[habit.difficulty] - comeback,
+    badge: habit.streak > best && G.BADGES.includes(habit.streak) ? habit.streak : 0,
+  });
 }
 
 function slip(habit) {
@@ -417,6 +536,14 @@ function habitRow(habit) {
   if (habit.perWeek < 7) notes.push(`${G.weekDone(habit, G.dayOf(now))}/${habit.perWeek} this week`);
   if (habit.kind === 'count') notes.push(`${G.countToday(habit, now)}/${habit.target} ${habit.unit}`);
   if (habit.kind === 'quit') notes.push(G.slipped(habit, now) ? 'slipped today' : 'tick if you stayed clean');
+  const today = G.dayOf(now);
+  const atMinimum = habit.log[today] === 0.5;
+  if (habit.remindAt || habit.cue) notes.push([habit.remindAt, habit.cue].filter(Boolean).join(' '));
+  if (G.isOff(game, habit, today)) notes.push('🌴 day off');
+  else if (habit.misses === 1 && !G.isDone(habit, now)) notes.push('⚠️ missed once, do not miss twice');
+  const comeback = G.comebackBonus(habit, today);
+  if (comeback && !G.isDone(habit, now)) notes.push(`💫 comeback +${comeback}`);
+  if (habit.minimum) notes.push(atMinimum ? `minimum done: ${habit.minimum}` : `minimum: ${habit.minimum}`);
 
   const controls = habit.kind === 'count'
     ? [iconButton('−', `Take one from ${habit.name}`, () => count(habit, -1)),
@@ -424,6 +551,10 @@ function habitRow(habit) {
        el('span', { textContent: G.isDone(habit, now) ? '✅' : '' })]
     : [...(habit.kind === 'quit'
          ? [button('Slipped', () => slip(habit), { className: 'plain', disabled: G.isDone(habit, now) || G.slipped(habit, now) })]
+         : []),
+       ...(habit.minimum && !G.isDone(habit, now)
+         ? [button(atMinimum ? '✓ Min' : 'Min', () => change(() => G.toggleMinimum(game, habit, new Date())),
+             { className: 'plain', ariaLabel: `Minimum version of ${habit.name}`, ariaPressed: String(atMinimum) })]
          : []),
        el('input', {
          type: 'checkbox',
@@ -456,8 +587,16 @@ function statsView() {
     return [el('p', { className: 'empty', textContent: 'Add a habit to start your history.' })];
   }
   const now = new Date();
-  return game.habits.map((habit) => {
+  const reviews = Object.entries(game.reviews).sort(([a], [b]) => b.localeCompare(a)).slice(0, 4);
+  const history = reviews.map(([week, r]) =>
+    el('div', { className: 'card' },
+      el('strong', { textContent: `Week of ${week}: ${P.score(game, week).percent}% done` }),
+      ...[['Worked', r.worked], ['In the way', r.blocked], ['Change', r.change]]
+        .filter(([, text]) => text)
+        .map(([label, text]) => el('small', { textContent: `${label}: ${text}` }))));
+  return [...game.habits.map((habit) => {
     const { kept, days } = G.consistency(habit, now);
+    const medals = G.badges(habit).map((n) => `🏅${n}`).join(' ');
     return el('div', { className: 'card' },
       el('div', { className: 'head' },
         el('span', { className: 'icon', textContent: habit.icon }),
@@ -466,8 +605,27 @@ function statsView() {
         iconButton('🔔', `Reminder for ${habit.name}`, () => remind(habit)),
         iconButton('✎', `Edit ${habit.name}`, () => habitForm(habit)),
         iconButton('✕', `Remove ${habit.name}`, () => remove(game.habits, habit, 'Its building, streak and history are deleted for good.'))),
+      ...(medals ? [el('div', { textContent: medals })] : []),
       calendar(habit));
-  });
+  }), ...history];
+}
+
+/** The 12-week target of a goal with one small block per week. */
+function quarterRows(goal) {
+  const progress = P.quarterProgress(game, goal, new Date());
+  if (!progress) return [];
+  const { target, weeks, week } = progress;
+  const done = weeks.reduce((sum, w) => sum + w.done, 0);
+  const planned = weeks.reduce((sum, w) => sum + w.planned, 0);
+  const when = week > P.CYCLE_WEEKS ? 'Cycle finished, set a new target' : `Week ${week} of ${P.CYCLE_WEEKS}`;
+  return [
+    el('div', {}, `🎯 ${target}`, el('small', { textContent: `${when}  •  ${done} of ${planned} actions done` })),
+    el('div', { className: 'weeks' }, ...weeks.map((w, n) =>
+      el('i', {
+        className: !w.planned ? '' : w.done === w.planned ? 'full' : w.done ? 'part' : 'none',
+        title: `Week ${n + 1}: ${w.done}/${w.planned}`,
+      }))),
+  ];
 }
 
 function bossCard(boss) {
@@ -511,7 +669,7 @@ function villageView() {
     : el('div', { className: 'village', textContent: 'Your village is empty. Add a habit to pitch the first tent.' });
   const attacking = game.bosses.filter(G.isActive).map((b) =>
     button(`🐉 ${b.name}  ❤️ ${G.hp(b)}  •  due ${b.deadline}`, () => show('bosses'), { className: 'alert' }));
-  return [village, ...attacking, ...goalWork(), ...game.habits.map(habitRow)];
+  return [village, ...attacking, ...goalWork(), ...game.habits.map(habitRow), ...(game.habits.length ? [holidayCard()] : [])];
 }
 
 const inOrder = (bosses) => [...bosses].sort((a, b) => a.won - b.won || a.deadline.localeCompare(b.deadline)).map(bossCard);
@@ -529,6 +687,8 @@ function goalsView() {
             el('small', { textContent: `${won} of ${milestones.length} milestones won${active ? '' : ' • add the next one'}` })),
           iconButton('✎', `Edit ${goal.name}`, () => goalForm(goal)),
           iconButton('✕', `Remove ${goal.name}`, () => removeGoal(goal))),
+        ...(goal.why ? [el('small', { textContent: `Why: ${goal.why}` })] : []),
+        ...quarterRows(goal),
         button('New milestone', () => bossForm(undefined, goal.id), { className: active ? 'plain' : '' })),
       ...inOrder(milestones),
     ];

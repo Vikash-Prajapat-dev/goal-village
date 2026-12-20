@@ -46,6 +46,14 @@
     .row small { display: block; opacity: .7; }
     .row input { width: 24px; height: 24px; accent-color: var(--accent); }
     .penalty { border: 2px solid #c0392b; }
+    .top { border: 2px solid #d9a520; }
+    .day { display: inline-block; margin-right: 8px; white-space: nowrap; }
+    .weeks { display: flex; gap: 3px; }
+    .weeks i { flex: 1; height: 10px; border-radius: 3px; background: color-mix(in srgb, currentColor 16%, transparent); }
+    .weeks i.full { background: #4f9e46; }
+    .weeks i.part { background: #a9cf8f; }
+    .weeks i.none { background: #d98b7d; }
+    #toast { position: fixed; left: 12px; right: 12px; bottom: 16px; margin: 0 auto; max-width: 530px; padding: 12px; border-radius: 12px; background: #26551f; color: #fff; text-align: center; font-weight: 600; }
     .icon { font-size: 28px; }
     nav { display: flex; gap: 8px; justify-content: center; margin-top: 16px; }
     dialog { width: min(360px, 90vw); border: 0; border-radius: 16px; }
@@ -68,6 +76,8 @@
     <div id="view"></div>
     <nav><button id="add" type="button">Add habit</button></nav>
   </main>
+
+  <p id="toast" role="status" hidden></p>
 
   <dialog id="dialog">
     <form method="dialog">

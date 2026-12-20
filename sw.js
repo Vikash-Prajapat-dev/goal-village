@@ -1,5 +1,5 @@
 // Network first, so updates arrive; the saved copy is used when offline.
-const CACHE = 'goal-village-v6';
+const CACHE = 'goal-village-v7';
 const FILES = ['./', 'index.html', 'art.js', 'app.js', 'game.js', 'gcal.js', 'plan.js', 'sync.js', 'config.js','manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', (event) => {
