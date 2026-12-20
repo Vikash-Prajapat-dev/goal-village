@@ -1,5 +1,6 @@
 import * as art from './art.js';
 import * as G from './game.js';
+import * as C from './gcal.js';
 import * as S from './sync.js';
 
 const KEY = 'goals_game_v1';
@@ -220,10 +221,44 @@ async function editPenalty() {
   if (result && result[0]) change(() => (game.penaltyTask = result[0]));
 }
 
+let calendarStatus = '';
+let calendarBusy = false;
+
+async function updateCalendar() {
+  if (calendarBusy) return;
+  calendarBusy = true;
+  calendarStatus = 'Updating…';
+  render();
+  try {
+    const written = await C.updateCalendar(game, (id) => {
+      if (game.calendarId !== id) change(() => (game.calendarId = id));
+    });
+    calendarStatus = `Calendar updated: ${written} events.`;
+  } catch (error) {
+    calendarStatus = `Not updated: ${error.message}`;
+  }
+  calendarBusy = false;
+  if (!$('dialog').open) render();
+}
+
+function calendarCard() {
+  if (!C.configured) return [];
+  return [el('div', { className: 'card' },
+    el('strong', { textContent: 'Google Calendar' }),
+    el('small', { textContent: calendarStatus || 'Adds habit reminders and boss deadlines to a Goal Village calendar. Update it after you change them.' }),
+    el('nav', {}, button(game.calendarId ? 'Update calendar' : 'Connect', updateCalendar, { disabled: calendarBusy })))];
+}
+
 async function remind(habit) {
-  const time = el('input', { type: 'time', value: '20:00', required: true });
-  const result = await ask(`Daily reminder: ${habit.name}`, [['Time (opens Google Calendar)', time]]);
+  const time = el('input', { type: 'time', value: habit.remindAt ?? '20:00', required: true });
+  const label = C.configured ? 'Time' : 'Time (opens Google Calendar)';
+  const result = await ask(`Daily reminder: ${habit.name}`, [[label, time]]);
   if (!result || !result[0]) return;
+  if (C.configured) {
+    change(() => (habit.remindAt = result[0]));
+    alert('Time saved. Tap Update calendar in the Shop tab to apply it.');
+    return;
+  }
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   el('a', { href: G.reminderUrl(habit.name, result[0], new Date(), zone), target: '_blank', rel: 'noopener' }).click();
 }
@@ -429,7 +464,7 @@ function shopView() {
       button('Export', exportBackup, { className: 'plain' }),
       button('Import', importBackup, { className: 'plain' })));
   const locked = game.penaltyDue ? [el('p', { textContent: '🔒 Locked until your penalty task is done.' })] : [];
-  return [...locked, ...rewards, penalty, ...syncCard(), backup];
+  return [...locked, ...rewards, penalty, ...calendarCard(), ...syncCard(), backup];
 }
 
 const VIEWS = { village: villageView, bosses: bossView, stats: statsView, shop: shopView };
@@ -469,6 +504,7 @@ window.addEventListener('online', sync);
 try {
   refresh();
   sync();
+  C.preload();
 } catch (error) {
   // Leave the saved data untouched so it can be recovered.
   $('view').textContent = `Could not read your saved village. ${error}`;
